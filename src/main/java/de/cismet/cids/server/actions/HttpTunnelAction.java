@@ -48,6 +48,13 @@ public class HttpTunnelAction implements UserAwareServerAction {
 
     private static final int BIG_SIZE_LOG_THRESHOLD = 104857600; // 100MB
     private static final int MB = 1048576;                       // 100MB
+    // without timeouts, a request to an unreachable server blocks the calling thread until the tcp connect timeout of
+    // the operating system expires (about 2 minutes) and a request to a server, which does not respond, blocks forever
+    private static final int CONNECTION_TIMEOUT = 10 * 1000;
+    // the maximum time of inactivity, while waiting for data. This is not the maximum duration of the request. The
+    // timeout is generous, so that slow requests are not aborted, but a server, which accepts the connection and never
+    // responds, does not block the thread forever
+    private static final int SO_TIMEOUT = 5 * 60 * 1000;
 
     //~ Enums ------------------------------------------------------------------
 
@@ -137,7 +144,7 @@ public class HttpTunnelAction implements UserAwareServerAction {
                 creds = null;
             }
 
-            final SimpleHttpAccessHandler handler = new SimpleHttpAccessHandler();
+            final SimpleHttpAccessHandler handler = new SimpleHttpAccessHandler(CONNECTION_TIMEOUT, SO_TIMEOUT);
             if (withContentType) {
                 final InputStream is = handler.doRequest(
                         url,

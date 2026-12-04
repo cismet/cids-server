@@ -29,9 +29,12 @@ public class RestHttpClientConfiguration {
 
     Integer defaultPoolSize;
     Integer defaultReadTimeout;
+    Integer defaultConnectionManagerTimeout;
     Integer idleConnectionTimeout;
     PathConfiguration[] config;
     String[] rootResources;
+    // the requests of the HttpTunnelAction to these hosts will be rejected without sending them to the server
+    String[] blockedTunnelHosts;
 
     //~ Inner Classes ----------------------------------------------------------
 
@@ -49,5 +52,6 @@ public class RestHttpClientConfiguration {
         private String path;
         private Integer poolSize;
         private Integer readTimeout;
+        private Integer connectionManagerTimeout;
     }
 }
