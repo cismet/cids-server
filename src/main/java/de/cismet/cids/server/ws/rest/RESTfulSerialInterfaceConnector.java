@@ -27,12 +27,14 @@ import com.sun.jersey.api.client.UniformInterfaceException;
 import com.sun.jersey.api.client.WebResource;
 import com.sun.jersey.core.util.MultivaluedMapImpl;
 
+import org.apache.commons.httpclient.ConnectionPoolTimeoutException;
 import org.apache.commons.httpclient.HttpStatus;
 import org.apache.log4j.Logger;
 
 import java.io.IOException;
 
 import java.net.SocketException;
+import java.net.URL;
 
 import java.rmi.RemoteException;
 
@@ -43,6 +45,7 @@ import java.security.NoSuchAlgorithmException;
 import java.security.UnrecoverableKeyException;
 
 import java.util.Collection;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Vector;
@@ -59,6 +62,7 @@ import javax.ws.rs.core.UriBuilder;
 
 import de.cismet.cids.server.CallServerService;
 import de.cismet.cids.server.actions.CalibrateTimeServerAction;
+import de.cismet.cids.server.actions.HttpTunnelAction;
 import de.cismet.cids.server.actions.ServerActionParameter;
 import de.cismet.cids.server.actions.TraceRouteServerAction;
 import de.cismet.cids.server.search.CidsServerSearch;
@@ -378,17 +382,17 @@ public final class RESTfulSerialInterfaceConnector implements CallServerService 
     }
 
     /**
-     * Creates a {@link WebResource.Builder} from the given path. Equal to <code>createWebResourceBuilder(path,
+     * Creates a {@link WebResource.Builder} from the given path. Equal to <code>createWebResourceBuilder(path, null,
      * null)</code>.
      *
      * @param   path  the path relative to the root resource
      *
      * @return  a <code>WebResource.Builder</code> ready to perform an operation (GET, POST, PUT...)
      *
-     * @see     #createWebResourceBuilder(java.lang.String, java.util.Map)
+     * @see     #createWebResourceBuilder(java.lang.String, java.lang.String, java.util.Map)
      */
     private WebResource.Builder createWebResourceBuilder(final String path) {
-        return createWebResourceBuilder(path, null);
+        return createWebResourceBuilder(path, null, null);
     }
 
     /**
@@ -397,11 +401,15 @@ public final class RESTfulSerialInterfaceConnector implements CallServerService 
      * of queryParams will be appended to the query.
      *
      * @param   path         the path relative to the root resource
+     * @param   poolKeys     the keys of separate connection pools, the most specific key first. The first configured
+     *                       pool will be used. Can be null
      * @param   queryParams  parameters of the query, may be null or empty.
      *
      * @return  a <code>WebResource.Builder</code> ready to perform an operation (GET, POST, PUT...)
      */
-    private WebResource.Builder createWebResourceBuilder(final String path, final Map<String, String> queryParams) {
+    private WebResource.Builder createWebResourceBuilder(final String path,
+            final String[] poolKeys,
+            final Map<String, String> queryParams) {
         // remove leading '/' if present
         final String resource;
         if (path == null) {
@@ -413,7 +421,7 @@ public final class RESTfulSerialInterfaceConnector implements CallServerService 
         }
 
         // create new client and webresource from the given resource
-        final Client c = JerseyClientCache.getInstance(rootResource, proxy).getJerseyHttpClient(path);
+        final Client c = JerseyClientCache.getInstance(rootResource, proxy).getJerseyHttpClient(path, poolKeys);
         final UriBuilder uriBuilder = UriBuilder.fromPath(resource);
 
         // add all query params that are present
@@ -444,19 +452,131 @@ public final class RESTfulSerialInterfaceConnector implements CallServerService 
      */
     private <T> T getResponsePOST(final String path, final Map queryData, final Class<T> type) throws IOException,
         ClassNotFoundException {
+        return getResponsePOST(path, null, queryData, type);
+    }
+
+    /**
+     * DOCUMENT ME!
+     *
+     * @param   <T>        DOCUMENT ME!
+     * @param   path       DOCUMENT ME!
+     * @param   poolKeys   the keys of separate connection pools, the most specific key first. The first configured pool
+     *                     will be used. Can be null
+     * @param   queryData  DOCUMENT ME!
+     * @param   type       DOCUMENT ME!
+     *
+     * @return  DOCUMENT ME!
+     *
+     * @throws  IOException             DOCUMENT ME!
+     * @throws  ClassNotFoundException  DOCUMENT ME!
+     */
+    private <T> T getResponsePOST(final String path,
+            final String[] poolKeys,
+            final Map queryData,
+            final Class<T> type) throws IOException, ClassNotFoundException {
         try {
-            final WebResource.Builder builder = createWebResourceBuilder(path);
+            final WebResource.Builder builder = createWebResourceBuilder(path, poolKeys, null);
 
             return getResponsePOST(builder, type, queryData);
         } catch (SocketException | ClientHandlerException e) {
+            if (isConnectionPoolTimeout(e)) {
+                // all connections of the pool are in use. Recreating the pool would bypass the limit of the pool
+                throw e;
+            }
+
             LOG.warn("Error while sending request to " + rootResource + path
                         + ". Recreate the connection pool and retry the request.",
                 e);
             JerseyClientCache.getInstance(rootResource, proxy).recreatePool();
-            final WebResource.Builder builder = createWebResourceBuilder(path);
+            final WebResource.Builder builder = createWebResourceBuilder(path, poolKeys, null);
 
             return getResponsePOST(builder, type, queryData);
         }
+    }
+
+    /**
+     * Determines the host of the request, if the given task is the HttpTunnelAction and the host of its url is blocked
+     * by the configuration.
+     *
+     * @param   taskname  DOCUMENT ME!
+     * @param   params    DOCUMENT ME!
+     *
+     * @return  the blocked host or null, if the request is not blocked
+     */
+    private String getBlockedTunnelHost(final String taskname, final ServerActionParameter... params) {
+        final String host = getTunnelHost(taskname, params);
+
+        if ((host != null) && JerseyClientCache.getInstance(rootResource, proxy).isTunnelHostBlocked(host)) {
+            return host;
+        }
+
+        return null;
+    }
+
+    /**
+     * Determines the host of the url, if the given task is the HttpTunnelAction.
+     *
+     * @param   taskname  DOCUMENT ME!
+     * @param   params    DOCUMENT ME!
+     *
+     * @return  the host in lower case or null, if the task is not the HttpTunnelAction or has no url
+     */
+    private static String getTunnelHost(final String taskname, final ServerActionParameter... params) {
+        if (!HttpTunnelAction.TASK_NAME.equals(taskname) || (params == null)) {
+            return null;
+        }
+
+        for (final ServerActionParameter param : params) {
+            if ((param != null) && HttpTunnelAction.PARAMETER_TYPE.URL.toString().equals(param.getKey())
+                        && (param.getValue() instanceof URL)) {
+                final String host = ((URL)param.getValue()).getHost();
+
+                return ((host != null) && !host.isEmpty()) ? host.toLowerCase(Locale.ROOT) : null;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Determines the keys of the connection pools, which can be used for the given task. The most specific key is the
+     * first one. A request of the HttpTunnelAction can use a separate pool for the host of its url.
+     *
+     * @param   taskname  DOCUMENT ME!
+     * @param   params    DOCUMENT ME!
+     *
+     * @return  DOCUMENT ME!
+     */
+    private static String[] getExecuteTaskPoolKeys(final String taskname, final ServerActionParameter... params) {
+        final String actionPoolKey = "executeTask/" + taskname;
+        final String host = getTunnelHost(taskname, params);
+
+        if (host != null) {
+            return new String[] { actionPoolKey + "/" + host, actionPoolKey };
+        } else {
+            return new String[] { actionPoolKey };
+        }
+    }
+
+    /**
+     * Checks, if the given exception was caused by a timeout while waiting for a free connection of the pool.
+     *
+     * @param   exception  DOCUMENT ME!
+     *
+     * @return  true, if the exception was caused by a ConnectionPoolTimeoutException
+     */
+    private static boolean isConnectionPoolTimeout(final Throwable exception) {
+        Throwable cause = exception;
+
+        while (cause != null) {
+            if (cause instanceof ConnectionPoolTimeoutException) {
+                return true;
+            }
+
+            cause = cause.getCause();
+        }
+
+        return false;
     }
 
     /**
@@ -1991,6 +2111,16 @@ public final class RESTfulSerialInterfaceConnector implements CallServerService 
             final Object body,
             final ConnectionContext context,
             final ServerActionParameter... params) throws RemoteException {
+        final String blockedHost = getBlockedTunnelHost(taskname, params);
+
+        if (blockedHost != null) {
+            // only one line without a stack trace, so that a blocked host does not flood the log
+            LOG.info("reject the request of the " + taskname + " to the blocked host " + blockedHost);
+
+            throw new RemoteException("the requests of the " + taskname + " to the host " + blockedHost
+                        + " are blocked");
+        }
+
         try {
             final ServerActionParameter[] effectiveParams = TraceRouteServerAction.extendParams(
                     serverName,
@@ -2007,7 +2137,12 @@ public final class RESTfulSerialInterfaceConnector implements CallServerService 
                         .append(
                             PARAM_PARAMELIPSE,
                             Converter.serialiseToString(effectiveParams, isCompressionEnabled()));
-            final Object result = getResponsePOST("executeTask", queryParams, Object.class);
+            // every server action can use a separate connection pool, so that slow actions cannot block the others
+            final Object result = getResponsePOST(
+                    "executeTask",
+                    getExecuteTaskPoolKeys(taskname, params),
+                    queryParams,
+                    Object.class);
             return CalibrateTimeServerAction.calibrate(serverName, taskname, taskdomain, result);
         } catch (final Exception ex) {
             throw createRemoteException(ex);

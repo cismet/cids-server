@@ -32,8 +32,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
@@ -61,6 +64,12 @@ public class JerseyClientCache {
     private static final int TIMEOUT = 10000;
     // without a read timeout, a request hangs forever, if the server does not respond
     private static final int DEFAULT_READ_TIMEOUT = 10 * 60 * 1000;
+    // the maximum time to wait for a free connection of the pool. 0 means, that the request waits until a connection
+    // is available
+    private static final int DEFAULT_CONNECTION_MANAGER_TIMEOUT = 0;
+    // the maximum number of pools, which will be derived from configured pools. This avoids an unlimited number of
+    // pools, if the pool keys contain e.g. arbitrary host names
+    private static final int MAX_DERIVED_POOLS = 100;
     // additional delay, before the connections of replaced clients will be closed
     private static final int SHUTDOWN_DELAY_MARGIN = 60 * 1000;
     // pooled connections, which were not used for this time, will be closed. Otherwise, a firewall can silently drop
@@ -80,10 +89,16 @@ public class JerseyClientCache {
     private final String rootResource;
     private final transient Map<String, List<Client>> clientLists = new HashMap<>();
     private final transient Map<String, Integer> pathReadTimeouts = new HashMap<>();
+    private final transient Map<String, Integer> pathPoolSizes = new HashMap<>();
+    private final transient Map<String, Integer> pathConnectionManagerTimeouts = new HashMap<>();
+    private final transient Set<String> blockedTunnelHosts = new HashSet<>();
     private int poolSize = DEFAULT_POOL_SIZE;
     private int readTimeout = DEFAULT_READ_TIMEOUT;
+    private int connectionManagerTimeout = DEFAULT_CONNECTION_MANAGER_TIMEOUT;
     private int idleConnectionTimeout = DEFAULT_IDLE_CONNECTION_TIMEOUT;
     private long lastRecached = 0;
+    private int derivedPoolCount = 0;
+    private boolean derivedPoolLimitLogged = false;
 
     private ScheduledExecutorService exec = Executors.newSingleThreadScheduledExecutor(new ThreadFactory() {
 
@@ -157,11 +172,11 @@ public class JerseyClientCache {
     //~ Methods ----------------------------------------------------------------
 
     /**
-     * Applies the given configuration to this cache.
+     * Applies the given configuration to this cache. This method is package private, so that it can be used by tests.
      *
      * @param  configuration  the configuration to apply
      */
-    private void applyConfiguration(final RestHttpClientConfiguration configuration) {
+    void applyConfiguration(final RestHttpClientConfiguration configuration) {
         if (configuration.getDefaultPoolSize() != null) {
             poolSize = configuration.getDefaultPoolSize();
         }
@@ -174,6 +189,21 @@ public class JerseyClientCache {
             idleConnectionTimeout = configuration.getIdleConnectionTimeout();
         }
 
+        if (configuration.getDefaultConnectionManagerTimeout() != null) {
+            connectionManagerTimeout = configuration.getDefaultConnectionManagerTimeout();
+        }
+
+        if (configuration.getBlockedTunnelHosts() != null) {
+            for (final String host : configuration.getBlockedTunnelHosts()) {
+                if (host != null) {
+                    blockedTunnelHosts.add(host.trim().toLowerCase(Locale.ROOT));
+                }
+            }
+
+            LOG.info("the requests of the httpTunnelAction to the following hosts will be rejected: "
+                        + blockedTunnelHosts);
+        }
+
         if (configuration.getConfig() != null) {
             for (final RestHttpClientConfiguration.PathConfiguration pathConfig : configuration.getConfig()) {
                 final String path = pathConfig.getPath();
@@ -182,9 +212,15 @@ public class JerseyClientCache {
                     pathReadTimeouts.put(path, pathConfig.getReadTimeout());
                 }
 
-                final int pathPoolSize = (pathConfig.getPoolSize() != null) ? pathConfig.getPoolSize() : poolSize;
+                if (pathConfig.getPoolSize() != null) {
+                    pathPoolSizes.put(path, pathConfig.getPoolSize());
+                }
 
-                clientCache.put(path, createClientsForPath(path, pathPoolSize));
+                if (pathConfig.getConnectionManagerTimeout() != null) {
+                    pathConnectionManagerTimeouts.put(path, pathConfig.getConnectionManagerTimeout());
+                }
+
+                clientCache.put(path, createClientsForPath(path, getPoolSize(path)));
             }
         }
     }
@@ -250,7 +286,7 @@ public class JerseyClientCache {
             for (final String path : clientCache.keySet()) {
                 final List<Client> oldClients = clientLists.get(path);
 
-                clientCache.put(path, createClientsForPath(path, poolSize));
+                clientCache.put(path, createClientsForPath(path, getPoolSize(path)));
                 closeClients(path, oldClients);
             }
 
@@ -354,6 +390,7 @@ public class JerseyClientCache {
         clientConfig.getProperties().put(ClientConfig.PROPERTY_READ_TIMEOUT, getReadTimeout(path));
 
         final Client[] clientArray = new Client[poolsize];
+        final int pathConnectionManagerTimeout = getConnectionManagerTimeout(path);
 
         for (int i = 0; i < poolsize; ++i) {
             final ApacheHttpClient client = ApacheHttpClient.create(clientConfig);
@@ -363,6 +400,12 @@ public class JerseyClientCache {
 
             connectionManager.setParams(httpClient.getHttpConnectionManager().getParams());
             httpClient.setHttpConnectionManager(connectionManager);
+
+            if (pathConnectionManagerTimeout > 0) {
+                // a request, which does not get a connection within this time, fails with a
+                // ConnectionPoolTimeoutException
+                httpClient.getParams().setConnectionManagerTimeout(pathConnectionManagerTimeout);
+            }
             clientArray[i] = client;
         }
 
@@ -451,6 +494,45 @@ public class JerseyClientCache {
     }
 
     /**
+     * Checks, if the requests of the HttpTunnelAction to the given host should be rejected.
+     *
+     * @param   host  DOCUMENT ME!
+     *
+     * @return  true, if the host is blocked
+     */
+    public synchronized boolean isTunnelHostBlocked(final String host) {
+        return (host != null) && blockedTunnelHosts.contains(host.toLowerCase(Locale.ROOT));
+    }
+
+    /**
+     * Determines the maximum time to wait for a free connection for the given path. A path specific timeout from the
+     * configuration takes precedence over the default timeout. A value of 0 disables the timeout.
+     *
+     * @param   path  DOCUMENT ME!
+     *
+     * @return  the connection manager timeout in milliseconds
+     */
+    private int getConnectionManagerTimeout(final String path) {
+        final Integer pathConnectionManagerTimeout = pathConnectionManagerTimeouts.get(path);
+
+        return (pathConnectionManagerTimeout != null) ? pathConnectionManagerTimeout : connectionManagerTimeout;
+    }
+
+    /**
+     * Determines the pool size for the given path. A path specific pool size from the configuration takes precedence
+     * over the default pool size.
+     *
+     * @param   path  DOCUMENT ME!
+     *
+     * @return  the pool size
+     */
+    private int getPoolSize(final String path) {
+        final Integer pathPoolSize = pathPoolSizes.get(path);
+
+        return (pathPoolSize != null) ? pathPoolSize : poolSize;
+    }
+
+    /**
      * DOCUMENT ME!
      *
      * @param   path  DOCUMENT ME!
@@ -463,6 +545,76 @@ public class JerseyClientCache {
         }
 
         return clientCache.get(path).next();
+    }
+
+    /**
+     * Provides a client from the pool of the first given pool key, for which a pool exists. If the pool exists only for
+     * a less specific key, a pool for the most specific key will be created with the settings of the existing pool.
+     * E.g. a configured pool for a server action results in a separate pool for every host, which is requested by this
+     * action. If there is no pool for any of the keys, a client from the pool of the given path will be provided. This
+     * allows to use separate pools for requests, which use the same path, e.g. for different server actions. So slow
+     * requests cannot block all connections of the path.
+     *
+     * @param   path      the path of the request
+     * @param   poolKeys  the keys of the separate pools, the most specific key first. Can be null
+     *
+     * @return  DOCUMENT ME!
+     */
+    public synchronized Client getJerseyHttpClient(final String path, final String... poolKeys) {
+        if (poolKeys != null) {
+            for (int i = 0; i < poolKeys.length; ++i) {
+                final String poolKey = poolKeys[i];
+
+                // a pool for the pool key will only be used, if it is configured or derived from a configured pool
+                if ((poolKey != null) && clientCache.containsKey(poolKey)) {
+                    if ((i > 0) && (poolKeys[0] != null) && createDerivedPool(poolKeys[0], poolKey)) {
+                        return clientCache.get(poolKeys[0]).next();
+                    }
+
+                    return clientCache.get(poolKey).next();
+                }
+            }
+        }
+
+        return getJerseyHttpClient(path);
+    }
+
+    /**
+     * Creates a pool for the given key with the settings of the given template pool. The number of derived pools is
+     * limited.
+     *
+     * @param   poolKey          the key of the new pool
+     * @param   templatePoolKey  the key of the existing pool, whose settings should be used
+     *
+     * @return  true, if the pool was created. False, if the maximum number of derived pools is reached
+     */
+    private boolean createDerivedPool(final String poolKey, final String templatePoolKey) {
+        if (derivedPoolCount >= MAX_DERIVED_POOLS) {
+            if (!derivedPoolLimitLogged) {
+                LOG.warn("The maximum number of " + MAX_DERIVED_POOLS + " derived pools is reached. The pool "
+                            + templatePoolKey + " will be used for " + poolKey + " and all further keys.");
+                derivedPoolLimitLogged = true;
+            }
+
+            return false;
+        }
+
+        if (pathPoolSizes.containsKey(templatePoolKey)) {
+            pathPoolSizes.put(poolKey, pathPoolSizes.get(templatePoolKey));
+        }
+
+        if (pathReadTimeouts.containsKey(templatePoolKey)) {
+            pathReadTimeouts.put(poolKey, pathReadTimeouts.get(templatePoolKey));
+        }
+
+        if (pathConnectionManagerTimeouts.containsKey(templatePoolKey)) {
+            pathConnectionManagerTimeouts.put(poolKey, pathConnectionManagerTimeouts.get(templatePoolKey));
+        }
+
+        clientCache.put(poolKey, createClientsForPath(poolKey, getPoolSize(poolKey)));
+        ++derivedPoolCount;
+
+        return true;
     }
 
     //~ Inner Classes ----------------------------------------------------------
